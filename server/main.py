@@ -1,28 +1,35 @@
-"""Lookup service for the Spam Call Blocker.
+"""Lookup + screening service for the Spam Call Blocker.
 
-Exposes POST /classify, which the iOS side queries for unknown callers.
-Decisions are cached per number so repeat callers don't re-query the model.
+Endpoints:
+  POST /twilio/voice     Twilio webhook — screens calls before the phone rings
+  POST /classify         JSON classification API (used for testing, Shortcuts
+                         automations, or a future iOS client)
+  GET  /decisions        Decision log (newest first)
+  GET  /lists            Owner allow/block/label lists
+  PUT  /lists/{kind}/{number}    Move a number onto a list (corrections)
+  DELETE /lists/{number}         Remove a number from all lists
 
 Run locally:
     uvicorn main:app --reload
 """
 
-import time
 from typing import Literal, Optional
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from classifier import ALLOW_FALLBACK, classify
+import decision_service
+import store
+from twilio_voice import router as twilio_router
 
-app = FastAPI(title="Spam Call Blocker — Lookup Service")
+app = FastAPI(title="Spam Call Blocker — Screening Service")
+app.include_router(twilio_router)
 
-CACHE_TTL_SECONDS = 6 * 60 * 60
-_cache: dict[str, tuple[float, dict]] = {}
+NUMBER_PATTERN = r"^\+\d{7,15}$"
 
 
 class CallMetadata(BaseModel):
-    caller_number: str = Field(pattern=r"^\+\d{7,15}$", description="E.164 number")
+    caller_number: str = Field(pattern=NUMBER_PATTERN, description="E.164 number")
     cnam: Optional[str] = None
     in_contacts: bool = False
     on_allow_list: bool = False
@@ -43,31 +50,40 @@ class DecisionResponse(BaseModel):
 
 @app.post("/classify", response_model=DecisionResponse)
 def classify_call(metadata: CallMetadata) -> DecisionResponse:
-    now = time.monotonic()
+    # Server-side lists override whatever flags the client sent.
+    lists = store.get_lists()
+    payload = metadata.model_dump()
+    payload["on_allow_list"] = payload["on_allow_list"] or metadata.caller_number in lists["allow"]
+    payload["on_block_list"] = payload["on_block_list"] or metadata.caller_number in lists["block"]
 
-    # Hard-rule inputs (contacts / owner lists) bypass the cache so a fresh
-    # correction takes effect immediately.
-    cacheable = not (metadata.in_contacts or metadata.on_allow_list or metadata.on_block_list)
-
-    if cacheable:
-        entry = _cache.get(metadata.caller_number)
-        if entry and now - entry[0] < CACHE_TTL_SECONDS:
-            return DecisionResponse(**entry[1], cached=True)
-
-    decision = classify(metadata.model_dump())
-
-    # Never cache a fail-open decision — a brief outage must not whitelist a
-    # spam number for the whole TTL.
-    if cacheable and decision != ALLOW_FALLBACK:
-        _cache[metadata.caller_number] = (now, decision)
-    return DecisionResponse(**decision)
+    decision, cached = decision_service.decide(payload)
+    return DecisionResponse(**decision, cached=cached)
 
 
-@app.delete("/cache/{number}")
-def evict(number: str) -> dict:
-    """Called by the app after an owner correction so the next lookup re-runs."""
-    _cache.pop(number, None)
-    return {"evicted": number}
+@app.get("/decisions")
+def decisions(limit: int = 200) -> list:
+    return store.get_decisions(limit)
+
+
+@app.get("/lists")
+def lists() -> dict:
+    return store.get_lists()
+
+
+@app.put("/lists/{kind}/{number}")
+def set_list(kind: Literal["allow", "block", "label"], number: str, note: Optional[str] = None) -> dict:
+    if not number.startswith("+") or not number[1:].isdigit():
+        raise HTTPException(422, "number must be E.164, e.g. +15551234567")
+    updated = store.set_list_entry(kind, number, note)
+    decision_service.evict(number)  # correction takes effect on the next call
+    return updated
+
+
+@app.delete("/lists/{number}")
+def remove_from_lists(number: str) -> dict:
+    updated = store.remove_number(number)
+    decision_service.evict(number)
+    return updated
 
 
 @app.get("/healthz")

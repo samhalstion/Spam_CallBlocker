@@ -4,6 +4,9 @@ __pycache__/
 .venv/
 .env
 
+# Runtime state (lists, decision log, call history)
+server/data/
+
 # Xcode / XcodeGen
 ios/SpamCallBlocker.xcodeproj/
 xcuserdata/

@@ -1,6 +1,6 @@
 # Spam Call Blocker
 
-An internal iOS app + lookup service that filters and labels spam calls so a
+An internal call-screening system that filters and labels spam calls so a
 small-business owner can confidently answer every call. The guiding rule
 throughout: **never cause a legitimate customer call to be missed** — blocking
 a real customer is worse than one spam ring-through.
@@ -8,113 +8,120 @@ a real customer is worse than one spam ring-through.
 The prompts that specify this system (the build spec and the Claude
 classification prompt) live in [`PROMPTS.md`](PROMPTS.md).
 
-## Architecture
+## How it works (no Mac required)
+
+The primary deployment is **cloud call screening**: business calls come in to
+a Twilio number, the screening service classifies the caller *before your
+iPhone rings*, and then:
+
+| Decision | What happens |
+|---|---|
+| `allow` | Call forwards to your iPhone, original caller ID shown |
+| `label` | Call forwards, but you hear a spoken *"Warning: likely spam call"* whisper first — hang up to decline, and the caller never connects |
+| `block` | Call is rejected; your phone never rings |
 
 ```
-┌─────────────── iPhone ───────────────┐      ┌───────── your server ─────────┐
-│ SpamCallBlocker app (SwiftUI)        │      │ FastAPI lookup service        │
-│   lists · decision log · stats ·     │      │   POST /classify              │
-│   kill switch                        │      │   per-number decision cache   │
-│        │ app group storage           │      │        │                      │
-│ CallDirectoryExtension (CallKit)     │      │ Claude Fable 5                │
-│   block + "Likely Spam" labels for   │      │   (claude-fable-5, effort=low,│
-│   known numbers                      │      │    structured JSON output,    │
-└──────────────────────────────────────┘      │    fail-open on any error)    │
-                                              └───────────────────────────────┘
+caller ──▶ Twilio number ──▶ POST /twilio/voice ──▶ decision
+                                   │                   allow / label ──▶ your iPhone rings
+                                   │                   block ──────────▶ rejected, no ring
+                                   ▼
+                     allow/block lists (hard rules)
+                                   │ unknown numbers
+                                   ▼
+                     Claude Fable 5 (claude-fable-5)
+                     effort=low · structured JSON output
+                     fail-open: any error ⇒ allow
 ```
 
-- **Known numbers** are handled entirely on-device by the Call Directory
-  extension: the app pushes block/label entries to iOS from the shared lists
-  and an imported spam dataset.
-- **Unknown numbers** are scored by the lookup service, which calls Claude
-  Fable 5 with call metadata (never audio, never contact names) and returns
-  `allow` / `label` / `block` with a confidence and reason.
-- **Three-tier policy:** `allow` rings normally, `label` rings with a
-  "Likely Spam" caller-ID label, `block` is reserved for high-confidence
-  known spam. The kill switch in Settings downgrades all blocking to labels.
-- **Fail open:** any classifier timeout, error, or refusal returns `allow`.
+- **Hard rules first:** your allow list always rings through; your block list
+  is always rejected. The model is only consulted for unknown numbers, and
+  its decisions are cached per number.
+- **Fail open:** any classifier timeout, error, or refusal forwards the call
+  normally. An API problem can never cost you a customer call. Fail-open
+  results are never cached.
+- **Corrections:** every call lands in the decision log; one API call moves a
+  number to the right list and takes effect on the next call.
 
 ## Repository layout
 
 ```
-PROMPTS.md                  Build spec + classification prompt
-ios/
-  project.yml               XcodeGen spec (generates SpamCallBlocker.xcodeproj)
-  SpamCallBlocker/          Main app: views, decision store, list manager
-  CallDirectoryExtension/   CallKit Call Directory handler
-  Shared/                   App-group storage shared by app and extension
-server/
-  main.py                   FastAPI lookup service (POST /classify)
-  classifier.py             Claude Fable 5 call + decision policy
+PROMPTS.md         Build spec + classification prompt
+server/            The screening service (this is the deployable product)
+  main.py          FastAPI app: /twilio/*, /classify, /decisions, /lists
+  twilio_voice.py  Twilio webhooks: screen, whisper, forward, reject
+  classifier.py    Claude Fable 5 call + decision policy
+  decision_service.py  Shared cache + policy layer
+  store.py         Lists, decision log, call history (JSON files in data/)
+ios/               Native-app scaffold (kept for the future — building it
+                   requires a Mac with Xcode; see "iOS app" below)
 ```
 
 ## Setup
 
-### 1. Lookup service
+### 1. Deploy the screening service
+
+Any host that runs Python and can hold secrets works (Fly.io, Railway,
+Render, a small VPS). Locally:
 
 ```bash
 cd server
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env          # add your ANTHROPIC_API_KEY
+cp .env.example .env    # set ANTHROPIC_API_KEY, OWNER_PHONE_NUMBER,
+                        # TWILIO_AUTH_TOKEN, PUBLIC_BASE_URL
 uvicorn main:app --host 0.0.0.0 --port 8000
 ```
 
-Smoke test:
+Only the phone number and call metadata are ever sent to the Claude API —
+no audio, no contact names.
+
+### 2. Connect a Twilio number
+
+1. Buy a local number in the [Twilio console](https://console.twilio.com)
+   (~$1–2/month + per-minute forwarding).
+2. On the number's configuration page, set **A call comes in** to
+   `Webhook` → `https://<your-deployment>/twilio/voice` (HTTP POST).
+3. Copy your **Auth Token** into the service's `TWILIO_AUTH_TOKEN` so webhook
+   signatures are verified.
+4. Call the Twilio number from another phone — your iPhone should ring with
+   the caller's number, and the call should appear in `GET /decisions`.
+
+### 3. Route business calls through it
+
+Two options, in increasing order of commitment:
+
+- **Conditional call forwarding:** keep giving out your existing number, and
+  forward unanswered/busy calls to the Twilio number (carrier feature). Only
+  the calls you don't pick up get screened.
+- **Make the Twilio number the business line** (strongest): publish the
+  Twilio number on your website/listings, or port your existing business
+  number to Twilio and get a new private SIM number for the iPhone. Every
+  business call is then screened before your phone rings.
+
+### 4. Manage lists and review decisions from the iPhone
+
+The API is small enough to drive from Safari or the iOS **Shortcuts** app
+(create shortcuts for these and add them to your home screen):
 
 ```bash
-curl -s localhost:8000/classify -H 'content-type: application/json' -d '{
-  "caller_number": "+18005550199",
-  "cnam": "SPAM RISK",
-  "spam_db_flag": "confirmed",
-  "prior_calls_from_number": 4,
-  "area_code_matches_business_region": false
-}'
+GET  /decisions                      # review recent calls
+PUT  /lists/allow/+15551234567       # never screen this number again
+PUT  /lists/block/+18005550199       # always reject
+PUT  /lists/label/+15559876543       # ring, but with the spam whisper
+DELETE /lists/+15551234567           # remove from all lists
 ```
 
-Deploy anywhere that can hold the API key (a small VPS, Fly.io, etc.).
-Only the phone number and call metadata are ever sent to the API.
+## iOS app (`ios/`, optional, needs a Mac)
 
-### 2. iOS app
-
-Requires Xcode 15+, an Apple Developer account, and
-[XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`).
-
-```bash
-cd ios
-xcodegen generate            # creates SpamCallBlocker.xcodeproj
-open SpamCallBlocker.xcodeproj
-```
-
-1. Set your development team on both targets (`project.yml` → `DEVELOPMENT_TEAM`,
-   or in Xcode signing settings).
-2. Register the app group `group.com.samhalstion.spamcallblocker` for both
-   bundle IDs in your developer account (Xcode's automatic signing can do this).
-3. Build and run on your iPhone.
-4. On the phone: **Settings > Phone > Call Blocking & Identification** and
-   enable **Spam Blocker Directory**.
-5. In the app's Settings tab, confirm the extension shows **Enabled**, then
-   import a spam dataset (one `+E164` number per line, optionally
-   `,confirmed` for block-worthy entries).
-
-## Wiring unknown-number lookups (phase 2)
-
-The service is ready today at `POST /classify`, but iOS only consults an
-external service at ring time through **Live Caller ID Lookup** (iOS 18+),
-which requires serving the dataset behind Apple's privacy-preserving PIR
-protocol — a nontrivial gateway on top of this service. Until that gateway is
-built, two interim options:
-
-- Rely on the Call Directory lists (imported dataset + corrections) for
-  ring-time behavior, and use the service after the fact: a Shortcuts
-  automation or manual check posts a missed caller's number to `/classify`
-  and logs the decision.
-- Route business calls through a VoIP number (e.g. Twilio) that queries
-  `/classify` before forwarding to the real line — this also enables true
-  pre-answer screening.
+The repo also contains a native SwiftUI app + CallKit Call Directory
+extension that labels/blocks known numbers on-device. It cannot be built
+without Xcode on a Mac. If a Mac (or a friend with one, or a CI pipeline
+with a paid Apple Developer account and TestFlight) becomes available later,
+`ios/README` steps: `xcodegen generate`, set the team ID, build to the phone.
+The cloud path above does not depend on it.
 
 ## Non-goals
 
-- No live-audio interception or recording (iOS forbids it; the design never
-  needs it).
-- No third-party analytics. Call data stays on the device and your server.
+- No live-audio interception on the iPhone (iOS forbids it; the Twilio path
+  screens *before* forwarding instead).
+- No third-party analytics. Call data stays on your server.
